@@ -1,0 +1,121 @@
+// 発表 (Presentation) のフォーム: 同じ部屋に、時間の重なる発表を保存できないようにする。
+var TakanawaForm = window.TakanawaForm || {};
+window.TakanawaForm = TakanawaForm;
+
+(function () {
+  "use strict";
+  const NOTICE = "ya_overlap";
+  const PERIOD = "ya_period";
+  const SKIP = [5, 6]; // 非アクティブ化と再アクティブ化の保存
+  const ACTIONS = { 2: "saveandclose", 59: "saveandnew" }; // ほかの保存は、開いたまま保存する
+
+  const value = (form, name) => {
+    const attribute = form.getAttribute(name);
+    return attribute ? attribute.getValue() : null;
+  };
+  const guid = (id) => id.replace(/[{}]/g, "").toLowerCase();
+  const show = (text) => new Date(text).toLocaleString("ja-JP", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+  function read(form) {
+    const room = value(form, "ya_room");
+    const start = value(form, "ya_starttime");
+    const end = value(form, "ya_endtime");
+    const id = form.data.entity.getId();
+    return {
+      id: id ? guid(id) : null,
+      room: room && room.length ? guid(room[0].id) : null,
+      start: start ? start.toISOString() : null,
+      end: end ? end.toISOString() : null
+    };
+  }
+  const keyOf = (input) => [input.id, input.room, input.start, input.end].join("|");
+
+  async function findOverlaps(input) {
+    const filter = `statecode eq 0 and _ya_room_value eq ${input.room} and ya_starttime lt ${input.end} and ya_endtime gt ${input.start}${input.id ? ` and ya_presentationid ne ${input.id}` : ""}`;
+    const result = await Xrm.WebApi.retrieveMultipleRecords("ya_presentation", `?$select=ya_code,ya_title,ya_starttime,ya_endtime&$filter=${encodeURIComponent(filter)}&$orderby=ya_starttime&$top=5`);
+    return result.entities.map((row) => `${row.ya_code}${row.ya_title ? ` ${row.ya_title}` : ""} (${show(row.ya_starttime)} ～ ${show(row.ya_endtime)})`);
+  }
+
+  function checkPeriod(form) {
+    const input = read(form);
+    const wrong = Boolean(input.start && input.end && input.end <= input.start);
+    const control = form.getControl("ya_endtime");
+    if (control) {
+      if (wrong) {
+        control.setNotification("終了は、開始より後の日時にしてください。", PERIOD);
+      } else {
+        control.clearNotification(PERIOD);
+      }
+    }
+    return !wrong;
+  }
+
+  // 重なりがなければ true を返す。確認できなかったときも保存しない
+  async function check(form) {
+    const input = read(form);
+    const key = keyOf(input);
+    form.takanawaChecked = null;
+    form.ui.clearFormNotification(NOTICE);
+    if (!checkPeriod(form)) {
+      return false;
+    }
+    let message = "";
+    if (input.room && input.start && input.end) {
+      try {
+        const found = await findOverlaps(input);
+        if (found.length) {
+          message = `この部屋には、時間が重なる発表があります。${found.join("、")}`;
+        }
+      } catch (error) {
+        message = "発表の時間の重なりを確認できませんでした。時間をおいて、もう一度保存してください。";
+      }
+    }
+    if (key !== keyOf(read(form))) {
+      return false; // 確認の間に、入力が変わった
+    }
+    if (message) {
+      form.ui.setFormNotification(message, "ERROR", NOTICE);
+      return false;
+    }
+    form.takanawaChecked = key;
+    return true;
+  }
+
+  function onSave(context) {
+    const form = context.getFormContext();
+    const args = context.getEventArgs();
+    const mode = args.getSaveMode();
+    if (SKIP.includes(mode)) {
+      return;
+    }
+    if (form.takanawaChecked && form.takanawaChecked === keyOf(read(form))) {
+      form.takanawaChecked = null; // 保存のたびに確認し直す
+      return;
+    }
+    // 確認が終わるまで保存を止め、重なりがなければ同じ操作で保存し直す
+    args.preventDefault();
+    check(form).then((ok) => {
+      if (ok) {
+        form.data.entity.save(ACTIONS[mode]);
+      }
+    });
+  }
+
+  const onChange = (context) => {
+    check(context.getFormContext());
+  };
+
+  // 新しい行を保存した後にも呼ばれるので、二重に登録しないように、外してから登録する
+  TakanawaForm.onLoad = function (context) {
+    const form = context.getFormContext();
+    ["ya_room", "ya_starttime", "ya_endtime"].forEach((name) => {
+      const attribute = form.getAttribute(name);
+      if (attribute) {
+        attribute.removeOnChange(onChange);
+        attribute.addOnChange(onChange);
+      }
+    });
+    form.data.entity.removeOnSave(onSave);
+    form.data.entity.addOnSave(onSave);
+  };
+})();
